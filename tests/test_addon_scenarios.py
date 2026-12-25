@@ -132,6 +132,22 @@ def test_leaving_art_mode_during_sync_keeps_it_queued(addon):
     assert len(addon.tv.photos) == 3
 
 
+def test_sync_is_not_done_when_a_reconnect_made_the_art_mode_unknown(addon):
+    """samsungframetv 4.4.0 sets art_mode to None when it closes the connection, so files are skipped"""
+    for name in ("a.jpg", "b.jpg", "c.jpg"):
+        write_image(addon.images, name)
+    addon.check()
+    addon.tv.reconnect_after_upload = 1
+
+    addon.client.post("/api/v1/sync")           # starts the sync at once, the TV is in art mode
+    assert addon.controller.job.state == "queued"
+    assert len(recorded(addon)) == 1
+
+    addon.check()                               # the check reads the art mode again
+    assert set(recorded(addon)) == {"a.jpg", "b.jpg", "c.jpg"}
+    assert len(addon.tv.photos) == 3
+
+
 def test_unconfirmed_upload_is_found_on_the_tv_instead_of_uploaded_again(addon):
     addon.tv.add_photo("MY_F1")                 # already on the TV, not ours
     write_image(addon.images, "a.jpg")
@@ -199,3 +215,45 @@ def test_slideshow_survives_an_addon_restart(theframe, addon, tmp_path):
     restarted = theframe.TheFrameController(options_file=str(write_options(tmp_path)))
     status = TestClient(restarted.app).get("/api/v1/status").json()
     assert (status["slideshow"]["count"], status["slideshow"]["position"]) == (2, 1)
+
+
+def test_free_photo_storage_is_reported_and_updated_by_a_sync(addon):
+    addon.tv.api_version = "6.0.0.0"
+    write_image(addon.images, "a.jpg")
+    addon.check()
+    before = addon.client.get("/api/v1/status").json()["photo_storage"]
+    assert before == {"free": 2_000_000_000, "system_low": False}
+
+    assert sync(addon) == "done"
+    assert addon.client.get("/api/v1/status").json()["photo_storage"]["free"] < before["free"]
+    assert addon.controller.job.warning is None
+
+
+def test_older_tvs_are_not_asked_for_their_photo_storage(addon):
+    write_image(addon.images, "a.jpg")
+    addon.check()
+    assert sync(addon) == "done"
+    assert addon.client.get("/api/v1/status").json()["photo_storage"] is None
+    assert addon.tv.storage_requests == 0       # they would not answer, and the request would time out
+
+
+def test_sync_that_does_not_fit_warns_and_names_the_full_storage(theframe, addon, monkeypatch):
+    monkeypatch.setattr(theframe, "SYNC_RETRY_DELAY", 0)
+    addon.tv.api_version = "6.0.0.0"
+    addon.tv.free_storage = 10
+    addon.tv.storage_full_on_upload = 2
+    for name in ("a.jpg", "b.jpg"):
+        write_image(addon.images, name)
+    addon.check()
+
+    assert sync(addon) == "queued"
+    job = addon.client.get("/api/v1/status").json()["job"]
+    assert "free for photos" in job["warning"]
+    assert job["error"] == "the TV reports: My Photos storage is full, delete some photos"
+    assert job["error_code"] == "insufficient_space"
+    assert len(recorded(addon)) == 1            # what fits is uploaded
+
+    addon.tv.storage_full_on_upload, addon.tv.free_storage = None, 10**9
+    addon.check()
+    job = addon.client.get("/api/v1/status").json()["job"]
+    assert (job["state"], job["error"], job["error_code"], job["warning"]) == ("done", None, None, None)

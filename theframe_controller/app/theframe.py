@@ -37,7 +37,7 @@ except ImportError:
     pass
 
 
-from samsungframetv import ipcontrol
+from samsungframetv import capabilities, exceptions, ipcontrol
 from samsungframetv.async_art import SamsungTVAsyncArt
 
 # Add-on options; set THEFRAME_OPTIONS to run outside Home Assistant (e.g. a dev options file)
@@ -46,12 +46,16 @@ OPTIONS_FILE = os.environ.get("THEFRAME_OPTIONS", "/data/options.json")
 POLL_INTERVAL = 10          # seconds between power state checks while the TV is on
 POLL_INTERVAL_EVENTS = 30   # same, while the TV's event connection is open and pushes changes itself
 POLL_INTERVAL_MAX = 30      # back-off limit while the TV does not answer at all
+SETTLE_PERIOD = 20          # after 'art mode off' from a TV that does not announce standby: check often for this long
+SETTLE_INTERVAL = 2         # seconds between those checks
 TV_CALL_TIMEOUT = 30        # outer safety net around TV calls, the library has its own timeouts
 TV_CHECK_TIMEOUT = 15       # power state check; the library's async REST calls have no timeout of their own
 TV_CONNECT_TIMEOUT = 10     # client timeout: sync REST call in the constructor and websocket open
 TV_ON_STATES = ('tv', 'art', 'on')
 # events the TV pushes on the art channel; recorded on a 2022 Frame (GQ55LS03B)
 TV_EVENTS = ('art_mode_changed', 'image_selected', 'go_to_standby', 'wakeup')
+DETAILS_MAX_AGE = 3600      # seconds before the TV's free photo storage and picture mode are read again
+PICTURE_MODES = {'art': 0, 'photo': 1}      # the TV's art mode picture mode, one for all images
 SYNC_RETRY_DELAY = 60       # seconds before a failed sync is retried
 SLIDESHOW_TICK = 5          # seconds between slideshow timer checks
 EVENT_KEEPALIVE = 15        # seconds between keep-alive comments on the event stream
@@ -64,12 +68,23 @@ NOMINATIM_DELAY = 1.1       # seconds between requests (Nominatim allows one per
 USER_AGENT = 'theframe-controller (https://github.com/exploramus/theframe-integration)'
 
 
+def fix_utf8(text):
+    '''
+    UTF-8 text that was decoded as Latin-1 ("MÃ¼ller"), decoded properly; any other text is returned unchanged.
+    HTTP headers and EXIF text arrive like this, and 1.6.5 and earlier saved them so
+    '''
+    try:
+        return text.encode('latin-1').decode('utf-8')
+    except (AttributeError, UnicodeError):
+        return text
+
+
 def request_user(request):
     '''
     the Home Assistant user behind an Ingress request, else "Home Assistant" (integration actions, direct API calls)
     '''
-    return (request.headers.get('X-Remote-User-Display-Name') or request.headers.get('X-Remote-User-Name')
-            or 'Home Assistant')
+    return fix_utf8(request.headers.get('X-Remote-User-Display-Name') or request.headers.get('X-Remote-User-Name')
+                    or 'Home Assistant')
 
 
 def api_error(status_code, code, message):
@@ -77,6 +92,18 @@ def api_error(status_code, code, message):
     /api/v1 error response: HTTP status plus a stable error code
     '''
     return JSONResponse(status_code=status_code, content={"error": {"code": code, "message": message}})
+
+
+def sync_error(error):
+    '''
+    (message, code) of a failed sync for the user; the code is the TV's art error in lower case, e.g.
+    insufficient_space, or None for other problems
+    '''
+    if isinstance(error, exceptions.ArtError) and error.error is not None:
+        return ('the TV reports: {}'.format(exceptions.ART_ERROR_DESCRIPTIONS[error.error]), error.error.name.lower())
+    if isinstance(error, exceptions.ArtRequestTimeoutError):
+        return ('the TV did not answer in time', None)
+    return (str(error) or type(error).__name__, None)
 
 
 def _rdf_text(root, tag):
@@ -115,7 +142,7 @@ def image_meta(path):
                 offset = str(exif_ifd.get(0x9011) or '').strip()  # OffsetTimeOriginal
                 meta['taken'] = taken + offset if re.fullmatch(r'[+-]\d\d:\d\d', offset) else taken
             if exif.get(0x010E) and str(exif[0x010E]).strip():  # ImageDescription
-                meta['description'] = str(exif[0x010E]).strip()
+                meta['description'] = fix_utf8(str(exif[0x010E])).strip()
             latitude = _gps_degrees(gps.get(2), gps.get(1))
             longitude = _gps_degrees(gps.get(4), gps.get(3))
             if latitude is not None and longitude is not None:
@@ -209,6 +236,8 @@ class Slideshow:
             if k in data:
                 setattr(self, k, data[k])
         self.collections = state.get('collections', {})
+        for collection in self.collections.values():
+            collection['updated_by'] = fix_utf8(collection.get('updated_by'))
         self.hidden_keywords = list((state.get('settings') or {}).get('hidden_keywords') or [])
         if self.collection_id not in self.collections:
             self.collection_id = None
@@ -275,6 +304,13 @@ class CollectionHistory:
                 self.entries = json.load(f).get('collections', {})
         except Exception as e:
             self.log.warning('could not read collection history from {}: {}'.format(self.path, e))
+            return
+        for entry in (e for entries in self.entries.values() for e in entries):
+            entry['user'] = fix_utf8(entry['user'])         # undo compares it with the requesting user
+            saved = [entry.get('after')] + [change.get('collection') for change in entry.get('inverse') or []]
+            for collection in saved:
+                if isinstance(collection, dict) and 'updated_by' in collection:
+                    collection['updated_by'] = fix_utf8(collection['updated_by'])
 
     def save(self):
         if not self.path:
@@ -352,10 +388,13 @@ class SyncJob:
         self.done = 0
         self.attempts = 0
         self.error = None
+        self.error_code = None          # the TV's art error, see sync_error()
+        self.warning = None             # the images will probably not fit on the TV
         self.ran = asyncio.Event()      # set each time a run ends
 
     def as_dict(self):
-        return {k: getattr(self, k) for k in ('id', 'kind', 'state', 'created', 'started', 'finished', 'total', 'done', 'attempts', 'error')}
+        return {k: getattr(self, k) for k in ('id', 'kind', 'state', 'created', 'started', 'finished', 'total', 'done', 'attempts', 'error', 'error_code',
+                                              'warning')}
 
 
 class EventHub:
@@ -412,6 +451,13 @@ class TVMonitor:
         self.error = None
         self.current_content_id = None
         self._wakeup = asyncio.Event()
+        self.art_api = None         # art API version, read each time the TV comes on (a firmware update can change it)
+        self._art_api_read = False
+        self.photo_storage = None   # {'free': bytes, 'system_low': bool}, None if the TV does not tell (before art API 6.0)
+        self.picture_mode = None    # a key of PICTURE_MODES, None if the TV does not have it (before art API 4)
+        self._details_read = 0
+        self._settle_until = 0      # see on_tv_event, art mode off
+        self._candidate = None
 
     @property
     def in_artmode(self):
@@ -428,6 +474,18 @@ class TVMonitor:
         '''
         return self.mon.tv is not None and self.mon.tv.is_alive()
 
+    @property
+    def announces_power(self):
+        '''
+        True if the TV pushes go_to_standby and wakeup. Art API 6.0 (2022 Frame since the November 2026 firmware)
+        does not, and says 'art mode off' on its way to standby too; unknown versions count as not announcing
+        '''
+        return bool(capabilities.ArtCapabilities(self.art_api).sends_power_events)
+
+    @property
+    def settling(self):
+        return time.monotonic() < self._settle_until
+
     def listen(self, tv):
         for name in TV_EVENTS:
             tv.set_callback(name, self.on_tv_event)
@@ -442,7 +500,14 @@ class TVMonitor:
             return
         name = data.get('event')
         self.log.debug('TV event: {}'.format(data))
+        if name == 'art_mode_changed' and data.get('status') != 'on' and not self.announces_power:
+            # going to standby or to TV mode: the checks tell, once two in a row agree
+            self._settle_until = time.monotonic() + SETTLE_PERIOD
+            self._candidate = None
+            self.poke()
+            return
         if name == 'art_mode_changed':
+            self._settle_until = 0
             self.set_state('art' if data.get('status') == 'on' else 'tv')
             if not self.in_artmode:
                 self.current_content_id = None
@@ -481,9 +546,11 @@ class TVMonitor:
         seconds until the next check; standby answers quickly and can turn into art mode any moment
         (motion sensor, remote), so only back off while the TV does not answer at all
         '''
+        if self.settling:
+            return SETTLE_INTERVAL
         if self.state in ('off', 'unknown') and self.state == previous:
             return min(delay * 2, self.interval_max)
-        return self.interval_events if self.events_connected else self.interval
+        return self.interval_events if self.events_connected and self.announces_power else self.interval
 
     async def check(self):
         '''
@@ -511,14 +578,72 @@ class TVMonitor:
             self.error = 'power state check failed: {}'.format(e)
             self.log.warning(self.error)
             state = 'unknown'
+        if self.settling and state not in (self.state, self._candidate):
+            self._candidate = state         # may be a state in between, the next check decides
+            return
+        self._candidate = None
         self.set_state(state)
+        if self.state in ('tv', 'art') and not self._art_api_read:
+            await self.read_art_api()
+            await self.read_details()
+        elif self.state in ('tv', 'art') and time.monotonic() - self._details_read > DETAILS_MAX_AGE:
+            await self.read_details()
         if self.in_artmode:
             self.current_content_id = await self.mon.get_current_artwork()
-            if self.mon.sync_pending:
+            if self.mon.sync_pending and not self.settling:
                 asyncio.create_task(self.mon.run_sync_job())
         else:
             self.current_content_id = None
         self.mon.publish_status()
+
+    async def read_art_api(self):
+        self._art_api_read = True           # not again until the TV comes back on, a TV that does not answer is slow
+        try:
+            async with asyncio.timeout(TV_CHECK_TIMEOUT):
+                version = await self.mon.tv.get_api_version()
+        except Exception as e:
+            self.log.info('could not read the art API version: {}'.format(e))
+            return
+        if version != self.art_api:
+            self.art_api = version
+            self.log.info('art API version: {}, announces standby: {}'.format(version, self.announces_power))
+
+    def tv_answers(self, request):
+        '''
+        True if the TV's art API version is known to have the request; newer TVs let unknown ones time out
+        '''
+        return request in (capabilities.ArtCapabilities(self.art_api).requests or ())
+
+    async def read_details(self):
+        self._details_read = time.monotonic()
+        await self.read_photo_storage()
+        await self.read_picture_mode()
+
+    async def read_picture_mode(self):
+        if not self.tv_answers('get_art_picture_mode'):
+            self.picture_mode = None
+            return
+        try:
+            async with asyncio.timeout(TV_CHECK_TIMEOUT):
+                value = int(await self.mon.tv.get_art_picture_mode())
+            self.picture_mode = next((name for name, number in PICTURE_MODES.items() if number == value), None)
+        except Exception as e:
+            self.log.info('could not read the picture mode: {}'.format(e))
+
+    async def read_photo_storage(self):
+        '''
+        free storage for uploaded photos
+        '''
+        if not self.tv_answers('get_myphoto_available_memory'):
+            self.photo_storage = None
+            return
+        try:
+            async with asyncio.timeout(TV_CHECK_TIMEOUT):
+                data = await self.mon.tv.get_myphoto_available_memory()
+            low = data.get('is_system_memory_insufficient')
+            self.photo_storage = {'free': int(data['available_memory_byte']), 'system_low': str(low).lower() == 'true'}
+        except Exception as e:
+            self.log.info('could not read the free photo storage: {}'.format(e))
 
     def set_state(self, state):
         previous = self.state
@@ -530,6 +655,7 @@ class TVMonitor:
         if state in TV_ON_STATES and previous not in TV_ON_STATES and self.mon.tv is not None:
             # the TV just came back, forget art requests that timed out while it was off
             self.mon.tv.reset_art_service()
+            self._art_api_read = False
 
 
 
@@ -766,7 +892,7 @@ class TheFrameController:
 
     def create_tv(self):
         '''
-        create the TV client; blocking (REST call and possibly a websocket open), run in a worker thread
+        create the TV client; run in a worker thread, it reads the token file (up to samsungframetv 4.3 it also called the TV)
         '''
         return SamsungTVAsyncArt(host=self.tv_ip, port=self.port, token_file=self.token_file, timeout=TV_CONNECT_TIMEOUT)
 
@@ -777,14 +903,20 @@ class TheFrameController:
             '''
             api_version = await self.tv.get_api_version()
             self.log.info('API version: {}'.format(api_version))
-            self.api_version = 0 if int(api_version.replace('.','')) < 4000 else 1
+            self.api_version = 0 if int(api_version.split('.')[0]) < 4 else 1
 
     def read_uploaded_files(self, json_path):
         try:
             with open(json_path, "r") as f:
                 content = f.read()
                 data = json.loads(content)
-                return data.get("uploaded_files", {})
+                files = data.get("uploaded_files", {})
+                if isinstance(files, dict):
+                    for entry in files.values():
+                        meta = entry.get('meta') if isinstance(entry, dict) else None
+                        if meta and meta.get('description'):
+                            meta['description'] = fix_utf8(meta['description'])
+                return files
         except FileNotFoundError:
             raise RuntimeError(f"JSON file not found: {json_path}")
         except json.JSONDecodeError:
@@ -1117,12 +1249,35 @@ class TheFrameController:
         if job is not None:
             job.total = len(self.new_files(files)) + len(self.modified_files(files))
             job.done = 0
+            job.warning = await self.storage_warning(self.new_files(files), self.modified_files(files))
         await self.add_files(files)
         await self.update_files(files)
-        if self.tv.art_mode is False:
-            self.log.info('tv left art mode during sync, queuing the rest')
+        if not self.tv.art_mode:        # None after the library reopened the connection; files are skipped then too
+            self.log.info('tv left art mode or reconnected during sync, queuing the rest')
             return False
         return True
+
+    async def storage_warning(self, new, modified):
+        '''
+        message if the images to upload are larger than the TV's free photo storage, else None. Only a warning:
+        the TV's own accounting is unknown, so the sync still uploads what fits. Modified images replace a version
+        of about the same size, so only the largest one counts
+        '''
+        if not new and not modified:
+            return None
+        await self.monitor.read_photo_storage()
+        storage = self.monitor.photo_storage
+        if storage is None:
+            return None
+        def size(name):
+            return os.path.getsize(os.path.join(self.folder, name))
+        needed = sum(size(f) for f in new) + max((size(f) for f in modified), default=0)
+        if needed <= storage['free']:
+            return None
+        warning = '{} images to upload need about {:.0f} MB, but the TV has only {:.0f} MB free for photos'.format(
+            len(new) + len(modified), needed / 1e6, storage['free'] / 1e6)
+        self.log.warning(warning)
+        return warning
 
     @property
     def sync_pending(self):
@@ -1154,7 +1309,7 @@ class TheFrameController:
             job.state = 'running'
             job.started = time.time()
             job.attempts += 1
-            job.error = None
+            job.error = job.error_code = None
             job.ran.clear()
             self.publish_status()
             try:
@@ -1162,18 +1317,21 @@ class TheFrameController:
                 if await self._do_sync(job):
                     job.state = 'done'
                     job.finished = time.time()
+                    job.warning = None      # everything fitted after all
                 else:
                     job.state = 'queued'
             except Exception as e:
                 self.log.warning('sync {} failed, retrying in art mode after {}s: {}'.format(job.id, SYNC_RETRY_DELAY, e))
                 job.state = 'queued'
-                job.error = str(e)
+                job.error, job.error_code = sync_error(e)
                 self._sync_retry_after = time.monotonic() + SYNC_RETRY_DELAY
             except asyncio.CancelledError:
                 job.state = 'queued'        # e.g. add-on shutting down; runs again next time
                 raise
             finally:
                 job.ran.set()
+        if job.attempts and self.monitor.in_artmode and self.monitor.photo_storage is not None:
+            await self.monitor.read_photo_storage()
         self.publish_status()
         self.events.publish('files', {'file_count': len(self.tv_files)})
         asyncio.create_task(self.resolve_places())
@@ -1606,6 +1764,9 @@ class TheFrameController:
             "last_check": self.monitor.last_check,
             "art_service_available": self.tv.art_service_available if self.tv is not None else None,
             "tv_events": self.monitor.events_connected,
+            "art_api": self.monitor.art_api,
+            "photo_storage": self.monitor.photo_storage,
+            "picture_mode": self.monitor.picture_mode,
             "ip_control": "paired" if self.paired_ip_control() else ("unpaired" if self.ip_control else "disabled"),
             "error": self.monitor.error,
             "event_clients": len(self.events.queues),
@@ -1656,6 +1817,9 @@ class TheFrameController:
             return None
         self.monitor.poke()
         return method
+
+    class PictureModeRequest(BaseModel):
+        mode: Literal['art', 'photo']
 
     class ShowRequest(BaseModel):
         file_name: Optional[str] = None
@@ -2042,6 +2206,27 @@ class TheFrameController:
                 self.log.warning("TV did not return its art mode settings: %s", e)
                 return api_error(502, "tv_error", "TV did not return its art mode settings")
             return {"settings": settings}
+
+        @self.app.put("/api/v1/picture_mode")
+        async def v1_picture_mode(req: self.PictureModeRequest):
+            '''
+            the TV's picture mode for Art Mode; applies to all images
+            '''
+            error = self.v1_unavailable(need='on')
+            if error:
+                return error
+            if not self.monitor.tv_answers('set_art_picture_mode'):
+                return api_error(501, "not_available", "this TV has no picture mode for Art Mode")
+            try:
+                async with asyncio.timeout(TV_CALL_TIMEOUT):
+                    await self.tv.set_art_picture_mode(PICTURE_MODES[req.mode])
+            except Exception as e:
+                self.log.warning("setting the picture mode failed: %s", e)
+                return api_error(502, "tv_error", "the TV did not accept the picture mode")
+            # not read back: the TV can apply it later, and answers "art" when reading fails
+            self.monitor.picture_mode = req.mode
+            self.publish_status()
+            return {"picture_mode": req.mode}
 
         @self.app.post("/api/v1/power_on")
         async def v1_power_on():

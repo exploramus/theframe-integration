@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from homeassistant.components.sensor import SensorEntity, SensorStateClass
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import UnitOfInformation
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DATA_FILES, DATA_STATUS, DOMAIN, IMAGE_META_FIELDS
@@ -24,6 +25,19 @@ async def async_setup_entry(
             SyncSensor(coordinator),
         ]
     )
+
+    # only TVs with art API 6.0 tell their free storage, and only once they are on
+    added = False
+
+    @callback
+    def add_storage_sensor() -> None:
+        nonlocal added
+        if not added and coordinator.status.get("photo_storage"):
+            added = True
+            async_add_entities([PhotoStorageSensor(coordinator)])
+
+    add_storage_sensor()
+    entry.async_on_unload(coordinator.async_add_listener(add_storage_sensor))
 
 
 class CurrentImageSensor(TheFrameEntity, SensorEntity):
@@ -123,4 +137,29 @@ class SyncSensor(TheFrameEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         job = self.coordinator.status.get("job") or {}
-        return {k: job.get(k) for k in ("total", "done", "attempts", "error", "started", "finished")}
+        return {k: job.get(k) for k in ("total", "done", "attempts", "error", "warning", "started", "finished")}
+
+
+class PhotoStorageSensor(TheFrameEntity, SensorEntity):
+    """Storage the TV has left for uploaded photos."""
+
+    _attr_name = "Free Photo Storage"
+    _attr_icon = "mdi:harddisk"
+    _attr_device_class = SensorDeviceClass.DATA_SIZE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
+    _attr_suggested_unit_of_measurement = UnitOfInformation.MEGABYTES
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, coordinator: TheFrameCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.entry_id}_photo_storage"
+
+    @property
+    def native_value(self) -> int | None:
+        return (self.coordinator.status.get("photo_storage") or {}).get("free")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        storage = self.coordinator.status.get("photo_storage") or {}
+        return {"system_storage_low": storage.get("system_low")}

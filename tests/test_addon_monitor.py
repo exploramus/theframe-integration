@@ -142,3 +142,52 @@ def test_checks_less_often_while_the_tv_pushes_events(addon):
     assert monitor.next_delay("art", 10) == 30
     addon.tv.connected = False
     assert monitor.next_delay("art", 10) == 10
+
+
+def test_standby_on_art_api_6_is_not_shown_as_tv_mode(theframe, addon):
+    """the November 2026 firmware sends no go_to_standby, only art mode off, before REST says standby"""
+    addon.tv.api_version = "6.0.0.0"
+    addon.check()
+    monitor = addon.controller.monitor
+    assert addon.client.get("/api/v1/status").json()["art_api"] == "6.0.0.0"
+    assert monitor.next_delay("art", 10) == 10              # no events to rely on: keep the shorter interval
+    seen = []
+    set_state = monitor.set_state
+    monitor.set_state = lambda state: (seen.append(state), set_state(state))
+
+    monitor._wakeup.clear()
+    addon.tv.push("art_mode_changed", status="off")
+    assert monitor.state == "art" and monitor._wakeup.is_set()
+    assert monitor.next_delay("art", 10) == theframe.SETTLE_INTERVAL
+    addon.tv.power = "tv"                                   # what the TV reports on its way to standby
+    addon.check()
+    addon.tv.power = "standby"
+    addon.check()
+    addon.check()
+    assert monitor.state == "standby"
+    assert "tv" not in seen
+
+
+def test_switching_to_tv_mode_on_art_api_6_is_shown_after_two_checks(addon):
+    addon.tv.api_version = "6.0.0.0"
+    addon.check()
+    monitor = addon.controller.monitor
+    addon.tv.push("art_mode_changed", status="off")
+    addon.tv.power = "tv"
+    addon.check()
+    assert monitor.state == "art"
+    addon.check()
+    assert monitor.state == "tv"
+    addon.tv.push("art_mode_changed", status="on")
+    assert monitor.state == "art" and not monitor.settling
+
+
+def test_art_api_version_is_read_again_when_the_tv_comes_back(addon):
+    addon.check()
+    assert addon.controller.monitor.announces_power is True
+    addon.tv.power = "off"                                  # firmware update
+    addon.check()
+    addon.tv.api_version, addon.tv.power = "6.0.0.0", "art"
+    addon.check()
+    assert addon.controller.monitor.art_api == "6.0.0.0"
+    assert addon.controller.monitor.announces_power is False

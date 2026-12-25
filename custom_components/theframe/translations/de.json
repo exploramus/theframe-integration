@@ -35,5 +35,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "sync_problem": {
+      "title": "The Frame: Bilder können nicht synchronisiert werden",
+      "description": "Beim Abgleich deiner Bilder mit dem Fernseher gibt es ein Problem:\n\n{message}\n\nDas Add-on versucht es weiter. Um Speicher freizugeben, entferne Bilder aus dem Bilderordner oder lösche Fotos auf dem Fernseher. Diese Meldung verschwindet, sobald ein Abgleich abgeschlossen ist."
+    }
   }
 }

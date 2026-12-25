@@ -5,6 +5,9 @@ import logging
 from unittest.mock import patch
 
 from conftest import BASE, STATUS
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
+import pytest
 
 
 def calls(addon, method, path):
@@ -230,3 +233,66 @@ async def test_ignored_keywords_are_sent_again_when_the_addon_comes_back(hass, a
         # once at setup, once when the event stream connected
         assert calls(addon, "PUT", "/api/v1/editor/settings") == [{"hidden_keywords": ["TheFrame"]}] * 2
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_photo_storage_sensor_appears_once_the_tv_reports_it(hass, setup_entry):
+    entity_id = "sensor.the_frame_free_photo_storage"
+    assert hass.states.get(entity_id) is None               # older TVs never report it
+    coordinator = hass.data["theframe"][setup_entry.entry_id]["coordinator"]
+    for free in (1_500_000_000, 1_400_000_000):
+        status = {**STATUS, "photo_storage": {"free": free, "system_low": False}}
+        coordinator.async_set_updated_data({**coordinator.data, "status": status})
+        await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert (float(state.state), state.attributes["unit_of_measurement"]) == (1400, "MB")
+
+
+async def test_full_storage_becomes_a_repair_issue_until_a_sync_works(hass, setup_entry):
+    issues = ir.async_get(hass)
+    issue_id = f"sync_problem_{setup_entry.entry_id}"
+    coordinator = hass.data["theframe"][setup_entry.entry_id]["coordinator"]
+
+    def job(**fields):
+        status = {**STATUS, "job": {**STATUS["job"], **fields}}
+        coordinator.async_set_updated_data({**coordinator.data, "status": status})
+        return issues.async_get_issue("theframe", issue_id)
+
+    assert job(error="connection dropped", error_code=None) is None     # retried, nothing to do for the user
+    issue = job(error="storage is full", error_code="insufficient_space", warning="2 images need 9 MB")
+    assert issue.translation_placeholders == {"message": "storage is full"}
+    assert job(state="running") is not None                             # a retry does not make it flicker
+    assert job(state="done") is None
+    assert job(state="running", warning="2 images need 9 MB") is not None
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+    assert issues.async_get_issue("theframe", issue_id) is None
+
+
+async def test_picture_mode_select(hass, setup_entry, addon):
+    entity_id = "select.the_frame_picture_mode"
+    assert hass.states.get(entity_id) is None               # the TV has not reported one
+    coordinator = hass.data["theframe"][setup_entry.entry_id]["coordinator"]
+
+    async def push(**fields):
+        coordinator.async_set_updated_data({**coordinator.data, "status": {**STATUS, **fields}})
+        await hass.async_block_till_done()
+
+    async def select(option):
+        await hass.services.async_call("select", "select_option", {"entity_id": entity_id, "option": option}, blocking=True)
+
+    await push(picture_mode="art")
+    assert hass.states.get(entity_id).state == "Art"
+
+    path = "/api/v1/picture_mode"
+    addon.put(BASE + path, json={"picture_mode": "photo"})
+    await select("Photo")
+    assert calls(addon, "PUT", path) == [{"mode": "photo"}]
+    assert hass.states.get(entity_id).state == "Photo"
+
+    addon.clear_requests()
+    addon.put(BASE + path, status=502, json={"error": {"code": "tv_error", "message": "no answer"}})
+    with pytest.raises(HomeAssistantError, match="no answer"):
+        await select("Art")
+    assert hass.states.get(entity_id).state == "Photo"
+
+    await push(picture_mode="photo", power_state="standby")
+    assert hass.states.get(entity_id).state == "unavailable"

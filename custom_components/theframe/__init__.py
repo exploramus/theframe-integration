@@ -30,6 +30,7 @@ from .const import (
 )
 from .coordinator import TheFrameCoordinator
 from .homekit import HomeKitReloader
+from .sync_issue import SyncIssue
 from .view import register_views
 
 # Eager import so HA's media_source discovery finds the module already in
@@ -88,6 +89,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_create_background_task(
         hass, coordinator.listen_for_events(), f"{DOMAIN}_events_{entry.entry_id}"
     )
+
+    entry.async_on_unload(SyncIssue(hass, coordinator).start())
 
     if entry.options.get(CONF_RELOAD_HOMEKIT):
         entry.async_on_unload(HomeKitReloader(hass, coordinator).start())

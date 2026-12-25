@@ -261,3 +261,28 @@ def test_thumbnail_only_serves_files_in_the_image_folder(addon, tmp_path):
         assert response.status_code == 404, name
     assert addon.controller.image_file("a.jpg") == str((addon.images / "a.jpg").resolve())
     assert addon.client.get("/api/v1/thumbnail/a.jpg").json()["error"]["code"] == "invalid_image"   # found, but a stand-in
+
+
+def test_picture_mode_is_read_and_set(addon):
+    addon.tv.picture_mode = 1
+    addon.check()
+    assert addon.client.get("/api/v1/status").json()["picture_mode"] == "photo"
+
+    assert addon.client.put("/api/v1/picture_mode", json={"mode": "art"}).json() == {"picture_mode": "art"}
+    assert addon.tv.picture_mode == 0
+    assert addon.client.get("/api/v1/status").json()["picture_mode"] == "art"
+    assert addon.client.put("/api/v1/picture_mode", json={"mode": "vivid"}).status_code == 422
+
+    addon.tv.power = "standby"
+    addon.check()
+    response = addon.client.put("/api/v1/picture_mode", json={"mode": "photo"})
+    assert (response.status_code, response.json()["error"]["code"]) == (409, "tv_not_on")
+    assert addon.tv.picture_mode == 0
+
+
+def test_tvs_without_picture_mode_are_not_asked(addon):
+    addon.tv.api_version = "2.03"
+    addon.check()
+    assert addon.client.get("/api/v1/status").json()["picture_mode"] is None
+    assert addon.client.put("/api/v1/picture_mode", json={"mode": "art"}).status_code == 501
+    assert addon.tv.picture_mode_requests == 0

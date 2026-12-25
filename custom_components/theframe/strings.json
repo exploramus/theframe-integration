@@ -35,5 +35,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "sync_problem": {
+      "title": "The Frame: images cannot be synced",
+      "description": "The sync of your images with the TV has a problem:\n\n{message}\n\nThe add-on keeps retrying. To free storage, remove images from the image folder or delete photos on the TV. This message disappears once a sync has finished."
+    }
   }
 }
