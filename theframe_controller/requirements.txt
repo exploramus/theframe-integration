@@ -3,5 +3,5 @@ pillow
 pydantic
 httpx
 wakeonlan
-samsungframetv==4.1.4
+samsungframetv==4.4.0
 iptcinfo3 @ git+https://github.com/james-see/iptcinfo3

@@ -286,3 +286,28 @@ def test_hidden_keywords_are_kept_and_announced(addon, tmp_path):
     assert restarted.get("/api/v1/editor/settings").json() == {"hidden_keywords": ["TheFrame", "exportiert"]}
     assert client.put("/api/v1/editor/settings", json={}).json() == {"hidden_keywords": ["TheFrame", "exportiert"]}
     assert queue.empty()                                                  # unchanged: no event
+
+
+def test_user_names_with_umlauts(theframe, addon, tmp_path):
+    """Home Assistant sends UTF-8 in the header, the server decodes headers as Latin-1"""
+    header = {"X-Remote-User-Display-Name": "Jürgen Groß".encode()}
+    cid = create(addon.client, ["a.jpg"], headers=header)
+    assert addon.client.get("/api/v1/collections").json()["collections"][0]["updated_by"] == "Jürgen Groß"
+
+    # saved by 1.6.5 or earlier: repaired when loaded, so undo still finds the user's own changes
+    for name in ("state.json", "history.json"):
+        path = tmp_path / name
+        garbled = "Jürgen Groß".encode().decode("latin-1")
+        text = path.read_text()
+        assert json.dumps("Jürgen Groß") in text
+        path.write_text(text.replace(json.dumps("Jürgen Groß"), json.dumps(garbled)))
+    controller = theframe.TheFrameController(options_file=str(tmp_path / "options.json"))
+    client = TestClient(controller.app)
+    assert client.get("/api/v1/collections").json()["collections"][0]["updated_by"] == "Jürgen Groß"
+    assert controller.history.entries[cid][0]["user"] == "Jürgen Groß"
+    assert controller.history.last_undoable(cid, "Jürgen Groß") is not None
+
+
+def test_text_that_is_not_garbled_stays_as_it_is(theframe):
+    for text in ("Anna", "Jürgen", "Café Größe", "東京", "", None):
+        assert theframe.fix_utf8(text) == text

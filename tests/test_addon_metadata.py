@@ -7,6 +7,7 @@ from fractions import Fraction
 
 from PIL import Image
 
+from conftest import write_options
 from test_addon_scenarios import sync, write_image
 
 XMP = (
@@ -46,6 +47,19 @@ def test_reads_title_capture_time_and_position(theframe, tmp_path):
         "longitude": 10.003403,
     }
     assert theframe.tv_date(meta) == "2026:08:15 12:16:09"
+
+
+def test_exif_description_with_umlauts(theframe, tmp_path):
+    exif = Image.Exif()
+    exif[0x010E] = "Müller am See".encode()          # cameras and Photos write UTF-8, Pillow reads Latin-1
+    Image.new("RGB", (8, 8)).save(tmp_path / "a.jpg", exif=exif)
+    assert theframe.image_meta(str(tmp_path / "a.jpg"))["description"] == "Müller am See"
+
+    # stored by 1.6.5 or earlier
+    path = tmp_path / "uploaded_files.json"
+    path.write_text(json.dumps({"uploaded_files": {"a.jpg": {"content_id": "MY_F1", "meta": {"description": "MÃ¼ller am See"}}}}))
+    controller = theframe.TheFrameController(options_file=str(write_options(tmp_path)))
+    assert controller.tv_files["a.jpg"]["meta"]["description"] == "Müller am See"
 
 
 def test_files_without_metadata_give_nothing(theframe, tmp_path):

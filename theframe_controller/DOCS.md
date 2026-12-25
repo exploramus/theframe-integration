@@ -50,6 +50,8 @@ A sync compares `image_path` with what the add-on uploaded and
 
 A sync runs as a background job, one at a time. If the TV is not in Art Mode the job waits (`queued`) and starts as soon as the TV enters Art Mode. A sync that fails, for example because the connection dropped, or that is cut short because the TV left Art Mode, stays queued and is retried. If the TV adds an image without confirming the upload, the add-on finds it on the TV instead of uploading it twice.
 
+On TVs that report their free photo storage (art API 6.0), a sync first compares it with the size of the images to upload. If they will probably not fit, it warns and still uploads what fits. A full storage, or terms that were not accepted on the TV, also appear in Home Assistant under **Settings > System > Repairs** until a sync works again.
+
 Start a sync with the integration's **Sync Files** button or the `theframe.sync_files` action.
 
 ### Keywords
@@ -140,10 +142,13 @@ max_exceeded: silent
 | --- | --- |
 | `power_state` | `off`, `standby`, `tv`, `art`, `on`, or `unknown` before the first check |
 | `current_content_id`, `current_file` | Image shown in Art Mode |
-| `job` | The current or last sync: `state` (`queued`, `running`, `done`), `total`, `done`, `attempts`, `error` |
+| `job` | The current or last sync: `state` (`queued`, `running`, `done`), `total`, `done`, `attempts`, `error` with the TV's `error_code`, and `warning` if the images will probably not fit |
 | `slideshow` | Slideshow settings, the active `collection` (name and `collection_id`), the image shown last (`current_file`, `position`) and the number of images (`count`) |
 | `collections` | Names of the saved collections |
 | `tv_events` | `true` while the TV's event connection is open |
+| `art_api` | The TV's art API version, e.g. `4.3.4.0` or `6.0.0.0` |
+| `photo_storage` | Free storage for uploaded photos in bytes (`free`); `null` if the TV does not report it |
+| `picture_mode` | The TV's picture mode for Art Mode, `art` or `photo`; `null` if the TV does not have it |
 | `event_clients` | Connected event stream clients; `1` when the integration is connected, `0` means it falls back to polling every 60 seconds |
 | `art_service_available` | `false` while the TV's art service stopped answering and requests pause briefly |
 | `ip_control` | `disabled`, `unpaired` or `paired` |
@@ -187,6 +192,7 @@ The integration uses the versioned API under `/api/v1`. Its full description is 
 | `GET /api/v1/collections/export`, `POST /api/v1/collections/import` | All collections as JSON; import adds them, a taken name gets a number |
 | `POST /api/v1/slideshow/next`, `/previous`, `/show` | Step through the slideshow, or show `{"position": n}` |
 | `GET /api/v1/settings` | The TV's Art Mode settings (brightness, colour temperature, motion sensor) |
+| `PUT /api/v1/picture_mode` | Set the TV's picture mode for Art Mode, for all images: `{"mode": "art"}` or `photo` |
 | `POST /api/v1/power_on` | Switch the TV on (IP Control or Wake-on-LAN) |
 | `POST /api/v1/ip_control/pair` | Pair IP Control |
 | `GET /api/v1/thumbnail/{file}?size=320` | JPEG thumbnail of an image file |

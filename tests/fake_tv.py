@@ -19,6 +19,7 @@ ART_ON = ("tv", "art")      # the art channel answers in these power states
 
 class FakeFrameTV:
     def __init__(self, power="art"):
+        self.api_version = FIXTURE["art_api_version"]
         self.power = power              # off, standby, tv, art
         self.latency = 0                # seconds before each answer
         self.photos = {}                # content_id -> available() item, category MY-C0002
@@ -29,15 +30,22 @@ class FakeFrameTV:
         self.upload_dates = []          # date passed with each upload
         self.selected = []
         self.drop_connection_on_upload = None   # raise ConnectionFailure on this upload (1-based)
+        self.reconnect_after_upload = None      # connection reopened after this upload (1-based), art_mode is unknown
+        self.art_mode_known = True
         self.leave_art_after_upload = None      # switch to 'tv' after this upload (1-based)
         self.unconfirmed_uploads = False        # add the image but return None, like a missed image_added
         self._next_id = 9000
         self.callbacks = {}
+        self.free_storage = 2_000_000_000
+        self.storage_requests = 0
+        self.picture_mode = 0
+        self.picture_mode_requests = 0
+        self.storage_full_on_upload = None      # answer this upload (1-based) with error -11
         self.connected = True           # art channel open, so events can be pushed
 
     @property
     def art_mode(self):
-        return self.power == "art"
+        return self.power == "art" if self.art_mode_known else None
 
     def add_photo(self, content_id=None):
         if content_id is None:
@@ -59,6 +67,7 @@ class FakeFrameTV:
 
     async def get_power_state(self, ip_control=None):
         await self._answer()
+        self.art_mode_known = True
         return self.power
 
     def set_callback(self, trigger, callback=None):
@@ -81,7 +90,22 @@ class FakeFrameTV:
 
     async def get_api_version(self):
         await self._art_request()
-        return FIXTURE["art_api_version"]
+        return self.api_version
+
+    async def get_myphoto_available_memory(self):
+        self.storage_requests += 1
+        await self._art_request()
+        return {"available_memory_byte": str(self.free_storage), "is_system_memory_insufficient": "false"}
+
+    async def get_art_picture_mode(self):
+        self.picture_mode_requests += 1
+        await self._art_request()
+        return self.picture_mode
+
+    async def set_art_picture_mode(self, mode):
+        self.picture_mode_requests += 1
+        await self._art_request()
+        self.picture_mode = mode
 
     async def get_current(self):
         await self._art_request()
@@ -103,11 +127,16 @@ class FakeFrameTV:
         count = len(self.uploaded) + 1
         if count == self.drop_connection_on_upload:
             raise exceptions.ConnectionFailure("connection dropped during upload")
+        if count == self.storage_full_on_upload:
+            raise exceptions.art_error("-11", "send_image")
         self.uploaded.append(file)
+        self.free_storage -= len(file)
         self.upload_dates.append(date)
         content_id = self.add_photo()
         if count == self.leave_art_after_upload:
             self.power = "tv"
+        if count == self.reconnect_after_upload:
+            self.art_mode_known = False
         return None if self.unconfirmed_uploads else content_id
 
     async def delete_list(self, content_ids):

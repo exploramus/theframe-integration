@@ -48,6 +48,8 @@ Checked against version 4.1.4 (released 2026-10-26; 4.0.0 on 2026-10-25).
 
 **Package facts.** PyPI name `samsungframetv`, import `samsungframetv`, Python ≥ 3.10 (add-on uses 3.11), LGPL-3.0. Dependencies: `websocket-client`, `requests`, `aiohttp`, `websockets>=13`, `async_timeout`; async support is included by default. Pin an exact version; the library is moving fast (six releases in two days).
 
+**Update 2026-12-25: 4.4.0** (add-on 1.6.6). The calls we use are unchanged. `close()` now sets `art_mode` to `None`, so sync treats an unknown art mode as interrupted. The November 2026 firmware of the 2022 Frame raises the art API to 6.0, which sends no `go_to_standby` or `wakeup` and sends `art_mode_changed` off on its way to standby too; so the monitor (3.1) reads the art API version each time the TV comes on; if the TV does not announce standby, it checks every 10 s and, after `art_mode_changed` off, every 2 s for 20 s, showing a new state once two checks in a row agree. Open: confirm on our TV (`art_api` in `/api/v1/status`).
+
 **What 4.x provides for this design:**
 
 | Library feature | Used for |

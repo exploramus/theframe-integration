@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, SLIDESHOW_INTERVAL_CHOICES_MIN
+from .api import TheFrameApiError
+from .const import DATA_STATUS, DOMAIN, SLIDESHOW_INTERVAL_CHOICES_MIN
 from .coordinator import TheFrameCoordinator
 from .entity import TheFrameEntity
 
@@ -27,6 +29,19 @@ async def async_setup_entry(
 ) -> None:
     coordinator: TheFrameCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     async_add_entities([CollectionSelect(coordinator), SlideshowIntervalSelect(coordinator)])
+
+    # TVs before art API 4 have no picture mode, the others tell it once they are on
+    added = False
+
+    @callback
+    def add_picture_mode() -> None:
+        nonlocal added
+        if not added and coordinator.status.get("picture_mode"):
+            added = True
+            async_add_entities([PictureModeSelect(coordinator)])
+
+    add_picture_mode()
+    entry.async_on_unload(coordinator.async_add_listener(add_picture_mode))
 
 
 class CollectionSelect(TheFrameEntity, SelectEntity):
@@ -76,3 +91,33 @@ class SlideshowIntervalSelect(TheFrameEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         await self.coordinator.set_slideshow(interval_minutes=int(option.split()[0]))
+
+
+class PictureModeSelect(TheFrameEntity, SelectEntity):
+    """The TV's picture mode for Art Mode; one setting for all images."""
+
+    _attr_name = "Picture Mode"
+    _attr_icon = "mdi:palette"
+    _attr_options = ["Art", "Photo"]
+
+    def __init__(self, coordinator: TheFrameCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.entry_id}_picture_mode"
+
+    @property
+    def available(self) -> bool:
+        """It can only be changed while the TV is on."""
+        return super().available and self.coordinator.status.get("power_state") in ("tv", "art", "on")
+
+    @property
+    def current_option(self) -> str | None:
+        mode = self.coordinator.status.get("picture_mode")
+        return mode.capitalize() if mode else None
+
+    async def async_select_option(self, option: str) -> None:
+        try:
+            await self.coordinator.api.set_picture_mode(option.lower())
+        except TheFrameApiError as err:
+            raise HomeAssistantError(f"Changing the picture mode failed: {err}") from err
+        status = {**self.coordinator.status, "picture_mode": option.lower()}
+        self.coordinator.async_set_updated_data({**self.coordinator.data, DATA_STATUS: status})

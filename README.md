@@ -24,7 +24,7 @@ The add-on works on its own through its API; the integration needs the add-on.
 - **Apple Home** — slideshow, keywords and interval through Home Assistant's HomeKit bridge.
 - **Settings survive restarts** — the add-on owns the slideshow state.
 
-Tested with a 2022 The Frame (GQ55LS03B); uses [samsungframetv](https://pypi.org/project/samsungframetv/) 4.1.
+Tested with a 2022 The Frame (GQ55LS03B); uses [samsungframetv](https://pypi.org/project/samsungframetv/) 4.4.
 
 ## Installation
 
@@ -43,12 +43,14 @@ Keep both at the same version; updates arrive through the add-on store and HACS.
 | `switch.the_frame_art_<keyword>` | One per keyword; the slideshow shows images with any active keyword. Created automatically; umlauts become `ae`/`oe`/`ue` (`Blüte` → `bluete`) |
 | `number.the_frame_slideshow_interval` | Minutes per image (1–30) |
 | `select.the_frame_slideshow_interval` | The same as a choice (1, 2, 3, 5, 10, 15, 20, 30 min) — Apple Home shows it as one switch per option |
+| `select.the_frame_picture_mode` | The TV's picture mode for Art Mode, `Art` or `Photo`; one setting for all images. 2022 and later TVs whose art API has it; appears once the TV is on |
 | `button.the_frame_sync_files` | Sync the image folder with the TV |
 | `button.the_frame_next_image`, `button.the_frame_previous_image` | Step through the slideshow |
 | `image.the_frame_current_image` | Picture of what the TV shows, for picture cards |
 | `sensor.the_frame_current_image` | Content ID of the current image; file name, keywords, title, description, capture time (`taken`), place and position as attributes |
 | `sensor.the_frame_image_count` | Images uploaded by the add-on |
-| `sensor.the_frame_sync` | Sync state: `idle`, `queued` (waiting for Art Mode), `running`, `done`; progress as attributes |
+| `sensor.the_frame_sync` | Sync state: `idle`, `queued` (waiting for Art Mode), `running`, `done`; progress, `error` and `warning` as attributes |
+| `sensor.the_frame_free_photo_storage` | Storage the TV has left for uploaded photos; only on TVs with art API 6.0 (2022 Frame: firmware from November 2026), appears once the TV is on |
 | `sensor.the_frame_slideshow_position` | Position in the slideshow (disabled by default) |
 | `binary_sensor.the_frame_in_art_mode` | TV is in Art Mode |
 | `binary_sensor.the_frame_sync_pending` | A sync is waiting for Art Mode |
