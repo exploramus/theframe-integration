@@ -557,3 +557,26 @@ def test_strip_and_delete_bar_fit_on_a_phone(served, page):
         assert box["x"] >= 0 and box["x"] + box["width"] <= 375, element
     assert page.evaluate("document.documentElement.scrollWidth") <= 375
     expect(page.locator("#delete-selected")).to_be_in_viewport()
+
+
+def test_late_answer_does_not_hide_a_newer_change(served, page):
+    """the answer to the strip's request arrives after someone else's later change was announced"""
+    base, http = served
+    http.put("/api/v1/slideshow", json={"mode": "keywords", "keywords": ["Sea"]})
+    open_editor(page, base)
+    interval = page.locator("#tv-interval")
+    expect(interval).to_have_value("2")
+
+    def answer_late(route):
+        response = route.fetch()
+        http.put("/api/v1/slideshow", json={"interval_minutes": 7})
+        page.wait_for_function("document.querySelector('#tv-interval').value === '7'")
+        route.fulfill(response=response)
+
+    page.route("**/api/v1/slideshow", answer_late)
+    with page.expect_response("**/api/v1/slideshow"):
+        interval.select_option("30")
+    expect(interval).to_be_enabled()
+    expect(page.locator("#tv-play")).to_be_enabled()
+    page.wait_for_timeout(300)
+    expect(interval).to_have_value("7")
