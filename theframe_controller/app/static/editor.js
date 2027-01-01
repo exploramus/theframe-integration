@@ -19,6 +19,7 @@ const state = {
   retryDelay: 1000,
   playing: null,              // name of the collection the slideshow plays
   tv: null,                   // status of the add-on: TV, slideshow and sync job
+  tvEvents: 0,                // status events received, to tell whether an answer is older than the strip
   tvBusy: false,              // a TV button was pressed and is not answered yet
   picking: null,              // files picked for deletion, a Set while images are being picked
   filmSelection: new Set(),   // selected files in the filmstrip
@@ -275,7 +276,11 @@ async function reloadCollections() {
 }
 
 async function reloadStatus() {
-  try { setStatus(await api("status")); } catch { /* the event stream or the next reload brings it */ }
+  const seen = state.tvEvents;
+  try {
+    const status = await api("status");
+    if (seen === state.tvEvents) setStatus(status);
+  } catch { /* the event stream or the next reload brings it */ }
 }
 
 function setStatus(status) {
@@ -334,7 +339,7 @@ function listen() {
     for (const k of [...state.search.keywords]) if (state.hidden.has(k)) state.search.keywords.delete(k);
     render();
   });
-  events.addEventListener("status", (e) => setStatus(JSON.parse(e.data)));
+  events.addEventListener("status", (e) => { state.tvEvents++; setStatus(JSON.parse(e.data)); });
   events.addEventListener("error", () => { state.eventsOpen = false; });
   // without the event stream (e.g. a proxy that buffers it), poll instead
   setInterval(() => { if (!state.eventsOpen) reload(); }, 30000);
@@ -449,18 +454,21 @@ function renderTv() {
 }
 
 // a button of the TV strip: one request at a time, the answer or the status event updates the strip
-async function tvAction(path, options) {
+async function tvAction(path, options, success) {
   state.tvBusy = true;
   renderTv();
-  const result = await direct(path, options);
+  const result = await direct(path, options, success);
   state.tvBusy = false;
   renderTv();
   return result;
 }
 
-async function updateSlideshow(changes) {
-  const slideshow = await tvAction("slideshow", { method: "PUT", body: changes });
-  if (slideshow && state.tv) setStatus({ ...state.tv, slideshow });
+// Events arrive in order, but an answer can arrive after the event of a later change; so the answer is only
+// used while no event came since the request. The event for this change comes in any case.
+async function updateSlideshow(changes, success) {
+  const seen = state.tvEvents;
+  const slideshow = await tvAction("slideshow", { method: "PUT", body: changes }, success);
+  if (slideshow && state.tv && seen === state.tvEvents) setStatus({ ...state.tv, slideshow });
 }
 
 function renderCollections() {
@@ -928,8 +936,7 @@ function wire() {
   $("history").addEventListener("click", showHistory);
   $("play").addEventListener("click", () => {
     const c = current();
-    direct("slideshow", { method: "PUT", body: { collection: c.name, enabled: true } }, "Playing " + c.name + " on the TV")
-      .then((slideshow) => { if (slideshow) { state.playing = slideshow.collection ?? null; renderCollections(); } });
+    updateSlideshow({ collection: c.name, enabled: true }, "Playing " + c.name + " on the TV");
   });
   $("tv-previous").addEventListener("click", () => tvAction("slideshow/previous", { method: "POST" }));
   $("tv-next").addEventListener("click", () => tvAction("slideshow/next", { method: "POST" }));
