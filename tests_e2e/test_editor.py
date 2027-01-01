@@ -309,7 +309,7 @@ def test_delete_and_restore(served, page):
     tile(page, "Dunes").click()
     wait_saved(page)
 
-    page.get_by_role("button", name="Delete").click()
+    page.get_by_role("button", name="Delete", exact=True).click()
     page.locator("#dialog-ok").click()
     expect(page.locator("#collection-header")).to_be_hidden()
     assert "Temporary" not in api_collections(http)
@@ -360,7 +360,7 @@ def test_new_collection_with_the_name_of_a_deleted_one(served, page):
     wait_saved(page)
     page.get_by_role("button", name="Play on TV").click()            # 1.6.0 broke the list from here on
     expect(page.locator(".toast", has_text="Playing Shades")).to_be_visible()
-    page.get_by_role("button", name="Delete").click()
+    page.get_by_role("button", name="Delete", exact=True).click()
     page.locator("#dialog-ok").click()
     expect(page.locator("#collection-header")).to_be_hidden()
 
@@ -386,7 +386,7 @@ def test_restore_a_collection_from_before_the_history(served, page, addon):
     addon.controller.history.entries.pop(cid)                        # as after the conversion from 1.5
     open_editor(page, base)
     page.locator("#collection-list button", has_text="Shades").click()
-    page.get_by_role("button", name="Delete").click()
+    page.get_by_role("button", name="Delete", exact=True).click()
     page.locator("#dialog-ok").click()
     expect(page.locator("#collection-header")).to_be_hidden()
     expect(page.locator(".toast", has_text="was deleted by")).to_have_count(0)   # own delete: no notice
@@ -441,3 +441,119 @@ def test_enter_in_a_dialog_confirms_it(served, page):
     page.keyboard.press("Escape")
     page.wait_for_timeout(300)
     assert list(api_collections(http)) == ["nature"]
+
+
+def status(http):
+    return http.get("/api/v1/status").json()
+
+
+def until(check, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not check():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.05)
+
+
+def test_tv_strip_controls_the_slideshow(served, page):
+    base, http = served
+    http.put("/api/v1/collections/Coast", json={"files": ["sea_1.jpg", "sea_2.jpg", "city.jpg"]})
+    http.put("/api/v1/slideshow", json={"collection": "Coast", "enabled": False})
+    open_editor(page, base)
+    strip = page.locator("#tv")
+    expect(strip.locator("#tv-playing")).to_have_text("Slideshow paused: Coast · 3 images")
+
+    strip.get_by_role("button", name="Play").click()
+    expect(strip.get_by_role("button", name="Pause")).to_be_visible()
+    assert status(http)["slideshow"]["enabled"] is True
+    strip.get_by_role("button", name="Next image").click()
+    expect(strip.locator("#tv-title")).to_have_text("Harbour at dawn")
+    expect(strip.locator("#tv-image")).to_have_js_property("naturalWidth", 160)
+    strip.get_by_role("button", name="Next image").click()
+    expect(strip.locator("#tv-title")).to_have_text("Dunes")
+    strip.get_by_role("button", name="Previous image").click()
+    expect(strip.locator("#tv-title")).to_have_text("Harbour at dawn")
+
+    strip.locator("#tv-interval").select_option("30")
+    until(lambda: status(http)["slideshow"]["interval_minutes"] == 30)
+    http.put("/api/v1/slideshow", json={"interval_minutes": 7, "enabled": False})    # changed in Home Assistant
+    expect(strip.locator("#tv-interval")).to_have_value("7")
+    expect(strip.get_by_role("button", name="Play")).to_be_visible()
+    expect(page.locator(".toast.error")).to_have_count(0)
+
+
+def test_tv_strip_outside_art_mode(served, addon, page):
+    base, http = served
+    http.put("/api/v1/slideshow", json={"keywords": ["Sea"], "mode": "keywords", "enabled": True})
+    addon.tv.power = "tv"
+    until(lambda: status(http)["power_state"] == "tv")
+    open_editor(page, base)
+    expect(page.locator("#tv-title")).to_have_text("TV is on, not in Art Mode")
+    expect(page.locator("#tv-next")).to_be_disabled()
+    expect(page.locator("#tv-play")).to_be_enabled()
+    page.get_by_role("button", name="Sync images").click()
+    expect(page.locator("#tv-sync-state")).to_have_text("Sync starts when the TV is in Art Mode")
+    expect(page.locator("#tv-sync")).to_be_disabled()
+    addon.tv.power = "art"
+    expect(page.locator("#tv-sync-state")).to_contain_text("Synced ", timeout=15000)
+    expect(page.locator("#tv-next")).to_be_enabled()
+
+
+def test_sync_from_the_strip_adds_new_images(served, addon, page):
+    base, _ = served
+    open_editor(page, base)
+    write_photo(addon.images, "lake.jpg", "Lake", ["Sea"], "2026:09:01 10:00:00", (10, 20, 30))
+    page.get_by_role("button", name="Sync images").click()
+    expect(tile(page, "Lake")).to_be_visible(timeout=10000)
+    expect(page.locator("#tv-sync")).to_be_enabled()
+
+
+def test_delete_images_and_restore_one(served, addon, page):
+    base, http = served
+    open_editor(page, base)
+    new_collection(page, "Trip")
+    for title in ("Dunes", "Chilehaus", "Old beech"):
+        tile(page, title).click()
+    wait_saved(page)
+
+    page.get_by_role("button", name="Delete images…").click()
+    expect(page.locator("#filmstrip-panel")).to_be_hidden()
+    expect(page.locator("#delete-selected")).to_be_disabled()
+    expect(page.locator("#delete")).to_be_disabled()         # the collection's own Delete
+    tile(page, "Dunes").click()
+    tile(page, "Chilehaus").click()
+    expect(page.locator("#delete-count")).to_have_text("2 images selected")
+    assert api_collections(http)["Trip"]["files"] == ["sea_2.jpg", "city.jpg", "forest.jpg"]    # picking changes nothing
+
+    page.locator("#delete-selected").click()
+    expect(page.locator("#dialog")).to_contain_text("Also leaves: Trip.")
+    page.locator("#dialog-cancel").click()
+    assert len(http.get("/api/v1/files").json()["files"]) == 4
+    page.locator("#delete-selected").click()
+    page.locator("#dialog-ok").click()
+
+    expect(page.locator("#grid .tile")).to_have_count(2)
+    expect(page.locator("#delete-bar")).to_be_hidden()
+    assert filmstrip_files(page) == ["forest.jpg"]
+    expect(page.locator("#filmstrip .missing")).to_have_count(0)
+    until(lambda: len(addon.tv.photos) == 2)
+
+    page.locator("#deleted-images summary").click()
+    page.get_by_role("button", name="Restore Dunes").click()
+    expect(tile(page, "Dunes")).to_be_visible(timeout=10000)
+    expect(page.locator("#filmstrip li")).to_have_count(2)
+    assert filmstrip_files(page) == ["sea_2.jpg", "forest.jpg"]
+    expect(page.locator("#deleted-images-list li")).to_have_count(1)
+    expect(page.locator(".toast.error")).to_have_count(0)
+
+
+def test_strip_and_delete_bar_fit_on_a_phone(served, page):
+    base, _ = served
+    page.set_viewport_size({"width": 375, "height": 700})
+    open_editor(page, base)
+    page.get_by_role("button", name="Delete images…").click()
+    tile(page, "Dunes").click()
+    for element in ("#tv-previous", "#tv-next", "#tv-interval", "#tv-sync", "#delete-selected", "#delete-cancel"):
+        box = page.locator(element).bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= 375, element
+    assert page.evaluate("document.documentElement.scrollWidth") <= 375
+    expect(page.locator("#delete-selected")).to_be_in_viewport()

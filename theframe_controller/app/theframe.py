@@ -212,6 +212,10 @@ class Slideshow:
         self.collections = {}       # id -> {'id', 'name', 'kind', 'files' or 'keywords', 'revision', 'updated', 'updated_by'}
         self.legacy_position = None # index from a version 1 state file, resolved to a file name by the controller
         self.hidden_keywords = []   # keywords the editor does not offer, set by the integration (its ignored keywords)
+        # images deleted from the library: file name -> {'deleted', 'deleted_by', 'title', 'entry'}; the file itself
+        # stays in the image folder (folders are often mirrored from a cloud, which would bring it back) and is not
+        # synced; entry is its uploaded_files entry while the TV still has the image, then None
+        self.deleted_files = {}
         self.load()
 
     def as_dict(self):
@@ -239,6 +243,7 @@ class Slideshow:
         for collection in self.collections.values():
             collection['updated_by'] = fix_utf8(collection.get('updated_by'))
         self.hidden_keywords = list((state.get('settings') or {}).get('hidden_keywords') or [])
+        self.deleted_files = dict(state.get('deleted_files') or {})
         if self.collection_id not in self.collections:
             self.collection_id = None
 
@@ -276,7 +281,8 @@ class Slideshow:
             tmp = self.path + '.tmp'
             with open(tmp, 'w') as f:
                 json.dump({'version': self.VERSION, 'slideshow': self.as_dict(), 'collections': self.collections,
-                           'settings': {'hidden_keywords': self.hidden_keywords}}, f)
+                           'settings': {'hidden_keywords': self.hidden_keywords},
+                           'deleted_files': self.deleted_files}, f)
             os.replace(tmp, self.path)
         except Exception as e:
             self.log.warning('could not save slideshow state to {}: {}'.format(self.path, e))
@@ -592,6 +598,8 @@ class TVMonitor:
             self.current_content_id = await self.mon.get_current_artwork()
             if self.mon.sync_pending and not self.settling:
                 asyncio.create_task(self.mon.run_sync_job())
+            if self.mon.deleted_on_tv() and not self.settling:
+                asyncio.create_task(self.mon.remove_deleted())
         else:
             self.current_content_id = None
         self.mon.publish_status()
@@ -833,6 +841,7 @@ class TheFrameController:
         self.tv_files = {}
         self.job = None                 # current or last sync job
         self._sync_retry_after = 0
+        self._remove_retry_after = 0
         self._last_advance = time.monotonic()
         self._published_status = None
         self.events = EventHub()
@@ -972,9 +981,9 @@ class TheFrameController:
         
     def get_folder_files(self):
         '''
-        returns list of files in folder is extension matches allowed image types
+        returns list of files in folder is extension matches allowed image types, without those deleted from the library
         '''
-        return [f for f in os.listdir(self.folder) if os.path.isfile(os.path.join(self.folder, f)) and self.get_file_type(os.path.join(self.folder, f)) in self.allowed_ext]
+        return [f for f in os.listdir(self.folder) if f not in self.slideshow.deleted_files and os.path.isfile(os.path.join(self.folder, f)) and self.get_file_type(os.path.join(self.folder, f)) in self.allowed_ext]
         
     async def get_current_artwork(self):
         '''
@@ -1120,6 +1129,8 @@ class TheFrameController:
         '''
         known = None
         for filename in filenames:
+            if filename in self.slideshow.deleted_files:
+                continue        # deleted from the library since this sync started
             path = os.path.join(self.folder, filename)
             file_data, file_type, exif_tags = self.read_file(path)
             meta = image_meta(path)
@@ -1169,6 +1180,114 @@ class TheFrameController:
             self.log.info('removing files from tv : {}'.format(content_ids))
             await self.tv.delete_list(content_ids)
             await self.sync_file_list()
+
+    def deleted_on_tv(self):
+        '''
+        deleted images the TV may still have: file name -> content_id
+        '''
+        return {name: d['entry']['content_id'] for name, d in self.slideshow.deleted_files.items() if d.get('entry')}
+
+    def delete_files(self, names, user):
+        '''
+        take images out of the library: they are not shown, listed or synced any more; returns the names deleted.
+        collections keep the file name, so a restored image is back at its place
+        '''
+        deleted = [f for f in dict.fromkeys(names) if f in self.tv_files]
+        now = time.time()
+        for name in deleted:
+            entry = self.tv_files[name]
+            self.slideshow.deleted_files[name] = {
+                'deleted': now, 'deleted_by': user, 'title': (entry.get('meta') or {}).get('title'), 'entry': entry}
+        if deleted:
+            self.slideshow.save()       # first: an entry in both files is taken off the TV by the next sync
+            for name in deleted:
+                self.tv_files.pop(name)
+            self.write_program_data()
+            self.log.info('deleted from the library by {}: {}'.format(user, deleted))
+            self.events.publish('files', {'file_count': len(self.tv_files)})
+            self.publish_status()
+        return deleted
+
+    def restore_files(self, names, user):
+        '''
+        put deleted images back into the library; returns (names restored, those that have to be uploaded again)
+        '''
+        restored = [f for f in dict.fromkeys(names) if f in self.slideshow.deleted_files and self.image_file(f)]
+        upload = []
+        for name in restored:
+            entry = self.slideshow.deleted_files[name].get('entry')
+            if entry:
+                self.tv_files[name] = entry     # the TV still has it
+            else:
+                upload.append(name)
+        if restored:
+            self.write_program_data()
+            for name in restored:
+                self.slideshow.deleted_files.pop(name)
+            self.slideshow.save()
+            self.log.info('restored to the library by {}: {}'.format(user, restored))
+            self.events.publish('files', {'file_count': len(self.tv_files)})
+            self.publish_status()
+        return restored, upload
+
+    async def _remove_deleted(self):
+        '''
+        take the deleted images off the TV and note which ones are gone; the caller holds the sync lock
+        '''
+        pending = self.deleted_on_tv()
+        if not pending:
+            return
+        on_tv = await self.get_tv_content('MY-C0002')
+        if on_tv is None:
+            return
+        remove = [content_id for content_id in pending.values() if content_id in on_tv]
+        if remove:
+            if self.monitor.current_content_id in remove and self.slideshow.enabled:
+                await self.slideshow_show(self.slideshow_position() + 1)
+            self.log.info('removing deleted images from tv : {}'.format(remove))
+            await self.tv.delete_list(remove)
+            on_tv = await self.get_tv_content('MY-C0002')
+            if on_tv is None:
+                return
+        for name, content_id in pending.items():
+            deleted = self.slideshow.deleted_files.get(name)
+            if content_id in on_tv:
+                continue
+            if deleted:
+                deleted['entry'] = None
+            elif self.tv_files.get(name, {}).get('content_id') == content_id:
+                # restored while the TV was removing it: upload it again
+                self.tv_files.pop(name)
+                self.write_program_data()
+                asyncio.create_task(self.sync_restored())
+        self.slideshow.save()
+
+    async def remove_deleted(self):
+        '''
+        take deleted images off the TV now if it is in art mode and no sync runs, else after the sync or at the
+        next art mode; unlike a sync this uploads nothing
+        '''
+        async with self._sync_lock:
+            if not self.monitor.in_artmode or not self.deleted_on_tv() or time.monotonic() < self._remove_retry_after:
+                return
+            try:
+                await self._remove_deleted()
+                if self.monitor.photo_storage is not None:
+                    await self.monitor.read_photo_storage()
+            except Exception as e:
+                self.log.warning('removing deleted images from the tv failed: {}'.format(e))
+            if self.deleted_on_tv():
+                self._remove_retry_after = time.monotonic() + SYNC_RETRY_DELAY
+        self.publish_status()
+
+    async def sync_restored(self):
+        '''
+        sync again for restored images; a sync already running has read the folder before they were back
+        '''
+        async with self._sync_lock:
+            pass
+        self.request_sync()
+        await self.run_sync_job()
 
     def image_file(self, name):
         '''
@@ -1243,6 +1362,7 @@ class TheFrameController:
         '''
         returns False if the tv left art mode during the sync, so some files were skipped
         '''
+        await self._remove_deleted()
         files = self.get_folder_files()
         await self.sync_file_list()
         await self.remove_files(files)
@@ -1383,8 +1503,9 @@ class TheFrameController:
     def collection_info(self, collection):
         info = {k: collection[k] for k in ('id', 'name', 'kind', 'revision', 'updated', 'updated_by')}
         if collection['kind'] == 'manual':
-            info.update(mode='files', files=collection['files'],
-                        missing=[f for f in collection['files'] if f not in self.tv_files])
+            # images deleted from the library are left out; the collection keeps their place for a restore
+            files = [f for f in collection['files'] if f not in self.slideshow.deleted_files]
+            info.update(mode='files', files=files, missing=[f for f in files if f not in self.tv_files])
         else:
             info.update(mode='keywords', keywords=collection['keywords'])
         info['count'] = len(self.collection_playlist(collection))
@@ -1834,6 +1955,9 @@ class TheFrameController:
         position: Optional[int] = Field(None, ge=-1)
         collection: Optional[str] = None
 
+    class FilesRequest(BaseModel):
+        files: list[str] = Field(min_length=1)
+
     class SettingsRequest(BaseModel):
         hidden_keywords: Optional[list[str]] = None
 
@@ -1920,6 +2044,45 @@ class TheFrameController:
         @self.app.get("/api/v1/files")
         async def v1_files():
             return {"files": await self.file_items()}
+
+        @self.app.post("/api/v1/files/delete")
+        async def v1_files_delete(req: self.FilesRequest, request: Request):
+            '''
+            delete images from the library: they leave the TV (in art mode, else as soon as it is) and are not synced
+            again; the files stay in the image folder, so they can be restored
+            '''
+            if self.config_error:
+                return api_error(503, "not_configured", self.config_error)
+            await self.check_file_dict_availability(reload=True)
+            deleted = self.delete_files(req.files, request_user(request))
+            if not deleted:
+                return api_error(404, "not_found", "no such image in the library")
+            self._remove_retry_after = 0
+            asyncio.create_task(self.remove_deleted())
+            return {"deleted": deleted}
+
+        @self.app.post("/api/v1/files/restore")
+        async def v1_files_restore(req: self.FilesRequest, request: Request):
+            '''
+            restore deleted images; those already taken off the TV are uploaded again by a sync
+            '''
+            if self.config_error:
+                return api_error(503, "not_configured", self.config_error)
+            restored, upload = self.restore_files(req.files, request_user(request))
+            if not restored:
+                return api_error(404, "not_found", "no such deleted image in the image folder")
+            if upload:
+                asyncio.create_task(self.sync_restored())
+            return {"restored": restored, "upload": upload}
+
+        @self.app.get("/api/v1/files/deleted")
+        async def v1_files_deleted():
+            '''
+            images deleted from the library whose file is still in the image folder, latest first
+            '''
+            files = [{"file_name": name, "title": d.get('title'), "deleted": d['deleted'], "deleted_by": d['deleted_by']}
+                     for name, d in self.slideshow.deleted_files.items() if self.image_file(name)]
+            return {"files": sorted(files, key=lambda f: -f['deleted'])}
 
         @self.app.get("/api/v1/keywords")
         async def v1_keywords():

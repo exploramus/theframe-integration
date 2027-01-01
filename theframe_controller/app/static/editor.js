@@ -18,13 +18,16 @@ const state = {
   sending: false,
   retryDelay: 1000,
   playing: null,              // name of the collection the slideshow plays
+  tv: null,                   // status of the add-on: TV, slideshow and sync job
+  tvBusy: false,              // a TV button was pressed and is not answered yet
+  picking: null,              // files picked for deletion, a Set while images are being picked
   filmSelection: new Set(),   // selected files in the filmstrip
   lastClick: null,            // {file, action} for shift-click ranges in the grid
   search: { text: "", keywords: new Set(), place: "", from: "", to: "", scope: "all" },
   scopeFor: undefined,        // collection the search scope was last set for (see applyScope)
-  autoScope: false,
-  deleting: new Set(),
-  hidden: new Set(),          // keywords not offered (the integration's ignored keywords)        // collections this editor is deleting, so their delete event is not reported           // true while the scope is "in" because a keyword collection was opened
+  autoScope: false,           // true while the scope is "in" because a keyword collection was opened
+  deleting: new Set(),        // collections this editor is deleting, so their delete event is not reported
+  hidden: new Set(),          // keywords not offered (the integration's ignored keywords)
   tiles: new Map(),           // file name -> grid tile element, reused between renders
   eventsOpen: false,
 };
@@ -271,6 +274,21 @@ async function reloadCollections() {
   if (state.selectedId && !state.base.has(state.selectedId)) select(null);
 }
 
+async function reloadStatus() {
+  try { setStatus(await api("status")); } catch { /* the event stream or the next reload brings it */ }
+}
+
+function setStatus(status) {
+  state.tv = status;
+  renderTv();
+  const playing = status.slideshow?.collection ?? null;
+  if (playing !== state.playing) { state.playing = playing; renderCollections(); }
+}
+
+async function reloadDeletedImages() {
+  try { renderDeletedImages((await api("files/deleted")).files); } catch { /* shown again on the next reload */ }
+}
+
 async function reloadDeleted() {
   try {
     const data = await api("collections/deleted");
@@ -283,6 +301,8 @@ async function reload() {
     await Promise.all([reloadFiles(), reloadCollections(), reloadSettings()]);
     setOnline(true);
     reloadDeleted();
+    reloadDeletedImages();
+    if (!state.eventsOpen) reloadStatus();
     render();
     flush();
   } catch (e) {
@@ -305,16 +325,16 @@ function listen() {
     if (data.change === "delete" || data.change === "undo" || data.change === "restore") reloadDeleted();
     render();
   });
-  events.addEventListener("files", () => reloadFiles().then(render).catch(() => {}));
+  events.addEventListener("files", () => {
+    Promise.all([reloadFiles(), reloadCollections()]).then(render).catch(() => {});   // counts and missing files change too
+    reloadDeletedImages();
+  });
   events.addEventListener("editor_settings", (e) => {
     state.hidden = new Set(JSON.parse(e.data).hidden_keywords || []);
     for (const k of [...state.search.keywords]) if (state.hidden.has(k)) state.search.keywords.delete(k);
     render();
   });
-  events.addEventListener("status", (e) => {
-    const playing = JSON.parse(e.data).slideshow?.collection ?? null;
-    if (playing !== state.playing) { state.playing = playing; renderCollections(); }
-  });
+  events.addEventListener("status", (e) => setStatus(JSON.parse(e.data)));
   events.addEventListener("error", () => { state.eventsOpen = false; });
   // without the event stream (e.g. a proxy that buffers it), poll instead
   setInterval(() => { if (!state.eventsOpen) reload(); }, 30000);
@@ -358,6 +378,7 @@ function results() {
 
 function render() {
   renderSyncState();
+  renderTv();
   renderCollections();
   applyScope();
   renderHeader();
@@ -373,6 +394,73 @@ function renderSyncState() {
   el.textContent = !state.online
     ? "Offline" + (waiting ? " – " + waiting + " change" + (waiting > 1 ? "s" : "") + " waiting" : "")
     : waiting ? "Saving…" : "All changes saved";
+}
+
+const INTERVALS = [1, 2, 5, 10, 15, 30, 60, 120, 240, 480, 1440];
+
+function fmtInterval(minutes) {
+  if (minutes === 1440) return "1 day";
+  return minutes % 60 ? minutes + " min" : minutes / 60 + " h";
+}
+
+// the strip with the image on the TV, the slideshow and the image sync
+function renderTv() {
+  const tv = state.tv;
+  $("tv").hidden = !tv;
+  if (!tv) return;
+  const show = tv.slideshow;
+  const file = tv.in_artmode ? tv.current_file : null;
+  const image = $("tv-image");
+  image.hidden = !file;
+  if (file && image.dataset.file !== file) { image.dataset.file = file; image.src = thumb(file, 160); }
+  $("tv-title").textContent = file ? label(file)
+    : tv.in_artmode ? (tv.current_content_id ? "An image that is not in the library" : "Art Mode")
+    : tv.power_state === "tv" ? "TV is on, not in Art Mode"
+    : tv.power_state === "unknown" ? "TV state unknown"
+    : tv.power_state === "on" ? "TV is on" : "TV is off";
+  const source = show.collection || (show.mode === "files" ? "playlist" : show.keywords.length ? "keywords " + show.keywords.join(", ") : "");
+  $("tv-playing").textContent = !show.count ? "Slideshow has no images"
+    : (!show.enabled ? "Slideshow paused" : tv.in_artmode ? "Slideshow playing" : "Slideshow continues in Art Mode")
+      + (source ? ": " + source : "") + " · " + show.count + (show.count === 1 ? " image" : " images");
+  const play = $("tv-play");
+  play.textContent = show.enabled ? "⏸\uFE0E Pause" : "▶\uFE0E Play";
+  play.disabled = state.tvBusy || (!show.enabled && !show.count);
+  for (const id of ["tv-previous", "tv-next"]) $(id).disabled = state.tvBusy || !tv.in_artmode || !show.count;
+
+  const interval = $("tv-interval");
+  const options = [...new Set([...INTERVALS, show.interval_minutes])].sort((a, b) => a - b);
+  if (options.join() !== [...interval.options].map((o) => o.value).join()) {
+    interval.replaceChildren(...options.map((m) => h("option", { value: m }, "every " + fmtInterval(m))));
+  }
+  interval.value = show.interval_minutes;
+
+  const job = tv.job;
+  const active = job && job.state !== "done";
+  $("tv-sync").disabled = state.tvBusy || Boolean(active);
+  const text = !job ? ""
+    : job.state === "running" ? (job.total ? "Syncing " + Math.min(job.done + 1, job.total) + " of " + job.total + "…" : "Syncing…")
+    : job.error ? "Sync failed, trying again in Art Mode: " + job.error
+    : active ? (tv.in_artmode ? "Sync is starting…" : "Sync starts when the TV is in Art Mode")
+    : "Synced " + new Date(job.finished * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+  // the live region is only written when it changes, so screen readers do not repeat it
+  const shown = text + (job?.warning ? " – " + job.warning : "");
+  if ($("tv-sync-state").textContent !== shown) $("tv-sync-state").textContent = shown;
+  $("tv-sync-state").classList.toggle("error", Boolean(job && (job.error || job.warning)));
+}
+
+// a button of the TV strip: one request at a time, the answer or the status event updates the strip
+async function tvAction(path, options) {
+  state.tvBusy = true;
+  renderTv();
+  const result = await direct(path, options);
+  state.tvBusy = false;
+  renderTv();
+  return result;
+}
+
+async function updateSlideshow(changes) {
+  const slideshow = await tvAction("slideshow", { method: "PUT", body: changes });
+  if (slideshow && state.tv) setStatus({ ...state.tv, slideshow });
 }
 
 function renderCollections() {
@@ -397,6 +485,24 @@ function renderDeleted(deleted) {
         const result = await direct("collections/" + d.id + "/restore",
           { method: "POST", body: { revision: d.revision - 1, id: newId() } }, "Restored " + d.name);
         if (result) { select(d.id); reloadDeleted(); }
+      },
+    }, "Restore"))));
+}
+
+function renderDeletedImages(files) {
+  $("deleted-images").hidden = !files.length;
+  $("deleted-images-list").replaceChildren(...files.map((f) => h("li", {},
+    h("img", { src: thumb(f.file_name, 160), loading: "lazy", alt: "" }),
+    h("span", { class: "name", title: f.file_name + ", deleted by " + f.deleted_by + ", " + new Date(f.deleted * 1000).toLocaleString() },
+      f.title || f.file_name),
+    h("button", {
+      "aria-label": "Restore " + (f.title || f.file_name),
+      onclick: async (e) => {
+        e.target.disabled = true;
+        const result = await direct("files/restore", { method: "POST", body: { files: [f.file_name] } });
+        if (!result) { e.target.disabled = false; return; }
+        toast("Restored " + (f.title || f.file_name) + (result.upload.length ? "; it is uploaded to the TV again" : ""));
+        refreshFiles();
       },
     }, "Restore"))));
 }
@@ -479,17 +585,34 @@ function renderGrid() {
   for (const file of shown) {
     const el = tile(file);
     const member = inCollection(file.file_name);
-    el.classList.toggle("in", member);
-    el.setAttribute("aria-pressed", c && c.kind === "manual" ? String(member) : "false");
+    el.classList.toggle("in", member && !state.picking);
+    el.classList.toggle("picked", Boolean(state.picking?.has(file.file_name)));
+    el.setAttribute("aria-pressed", String(state.picking ? state.picking.has(file.file_name)
+      : Boolean(c && c.kind === "manual" && member)));
   }
   $("grid").replaceChildren(...shown.map((f) => state.tiles.get(f.file_name)));
   $("result-count").textContent = shown.length + " of " + state.files.length + " images";
+  renderPicking();
+}
+
+function renderPicking() {
+  const picking = state.picking;
+  $("delete-mode").hidden = Boolean(picking);
+  $("delete-mode").disabled = !state.files.length;
+  $("delete-bar").hidden = !picking;
+  $("grid").classList.toggle("picking", Boolean(picking));
+  $("add-results").disabled = Boolean(picking);
+  $("delete").disabled = Boolean(picking);          // deletes the collection, easily mistaken for the images' Delete
+  if (!picking) return;
+  for (const f of [...picking]) if (!state.byName.has(f)) picking.delete(f);
+  $("delete-count").textContent = picking.size ? images(picking.size) + " selected" : "Click the images to delete";
+  $("delete-selected").disabled = !picking.size;
 }
 
 function renderFilmstrip() {
   const c = current();
   const panel = $("filmstrip-panel");
-  panel.hidden = !c || c.kind !== "manual";
+  panel.hidden = !c || c.kind !== "manual" || Boolean(state.picking);
   if (panel.hidden) return;
   for (const f of [...state.filmSelection]) if (!c.files.includes(f)) state.filmSelection.delete(f);
   const missing = new Set(c.missing || []);
@@ -544,7 +667,54 @@ function insertAnchor(c) {
   return selected.length ? { after: selected[selected.length - 1] } : {};
 }
 
+function images(n) { return n + (n === 1 ? " image" : " images"); }
+
+function setPicking(picking) {
+  state.picking = picking;
+  state.lastClick = null;
+  renderGrid();
+  renderFilmstrip();
+}
+
+function pick(file, shift) {
+  const add = !state.picking.has(file);
+  let range = [file];
+  if (shift && state.lastClick) {
+    const shown = results().map((f) => f.file_name);
+    const [a, b] = [shown.indexOf(state.lastClick.file), shown.indexOf(file)].sort((x, y) => x - y);
+    if (a >= 0) range = shown.slice(a, b + 1);
+  }
+  for (const f of range) add ? state.picking.add(f) : state.picking.delete(f);
+  state.lastClick = { file };
+  renderGrid();
+}
+
+async function refreshFiles() {
+  try { await Promise.all([reloadFiles(), reloadCollections()]); } catch { /* the event stream catches up */ }
+  reloadDeletedImages();
+  render();
+}
+
+async function deletePicked() {
+  const files = [...state.picking];
+  // a search made after picking can hide some of them, so name what is deleted
+  const names = files.slice(0, 5).map(label).join(", ") + (files.length > 5 ? " and " + (files.length - 5) + " more" : "");
+  const used = collections().filter((c) => c.kind === "manual" && c.files.some((f) => files.includes(f))).map((c) => c.name);
+  const ok = await ask("Delete " + images(files.length) + "?", [{ type: "html", element: h("div", { class: "explain" },
+    h("p", {}, names),
+    used.length ? h("p", {}, "Also leaves: " + used.join(", ") + ".") : null,
+    h("p", { class: "muted" }, "Removed from the library and the TV, and not synced again. The files stay in the image folder, "
+      + "so you can restore them under Deleted images.")) }], "Delete");
+  if (!ok) return;
+  const result = await direct("files/delete", { method: "POST", body: { files } });
+  if (!result) return;
+  toast("Deleted " + images(result.deleted.length));
+  setPicking(null);
+  refreshFiles();
+}
+
 function onTileClick(file, shift) {
+  if (state.picking) { pick(file, shift); return; }
   const c = current();
   if (!c || c.kind !== "manual") return;
   const member = c.files.includes(file);
@@ -761,6 +931,17 @@ function wire() {
     direct("slideshow", { method: "PUT", body: { collection: c.name, enabled: true } }, "Playing " + c.name + " on the TV")
       .then((slideshow) => { if (slideshow) { state.playing = slideshow.collection ?? null; renderCollections(); } });
   });
+  $("tv-previous").addEventListener("click", () => tvAction("slideshow/previous", { method: "POST" }));
+  $("tv-next").addEventListener("click", () => tvAction("slideshow/next", { method: "POST" }));
+  $("tv-play").addEventListener("click", () => updateSlideshow({ enabled: !state.tv.slideshow.enabled }));
+  $("tv-interval").addEventListener("change", (e) => updateSlideshow({ interval_minutes: Number(e.target.value) }));
+  $("tv-sync").addEventListener("click", async () => {
+    const result = await tvAction("sync", { method: "POST" });
+    if (result && !state.eventsOpen) reloadStatus();
+  });
+  $("delete-mode").addEventListener("click", () => setPicking(new Set()));
+  $("delete-cancel").addEventListener("click", () => setPicking(null));
+  $("delete-selected").addEventListener("click", deletePicked);
   $("import").addEventListener("change", (e) => { if (e.target.files[0]) importCollections(e.target.files[0]); e.target.value = ""; });
   $("add-results").addEventListener("click", () => {
     const c = current();

@@ -14,6 +14,24 @@
     <span id="sync-state" class="pill" role="status" aria-live="polite">Loading…</span>
   </header>
 
+  <section id="tv" class="tv" aria-label="TV" hidden>
+    <img id="tv-image" alt="" hidden>
+    <div class="tv-now">
+      <strong id="tv-title"></strong>
+      <span id="tv-playing" class="muted"></span>
+    </div>
+    <div class="tv-buttons">
+      <button id="tv-previous" title="Previous image" aria-label="Previous image">⏮&#xFE0E;</button>
+      <button id="tv-play"></button>
+      <button id="tv-next" title="Next image" aria-label="Next image">⏭&#xFE0E;</button>
+      <select id="tv-interval" aria-label="Time per image"></select>
+    </div>
+    <div class="tv-sync">
+      <button id="tv-sync">Sync images</button>
+      <span id="tv-sync-state" class="muted" role="status"></span>
+    </div>
+  </section>
+
   <div class="layout">
     <aside class="sidebar" aria-label="Collections">
       <div class="sidebar-actions">
@@ -23,6 +41,10 @@
       <details id="deleted" class="deleted">
         <summary>Recently deleted</summary>
         <ul id="deleted-list"></ul>
+      </details>
+      <details id="deleted-images" class="deleted" hidden>
+        <summary>Deleted images</summary>
+        <ul id="deleted-images-list"></ul>
       </details>
       <div class="sidebar-footer">
         <a id="export" href="../api/v1/collections/export" download="theframe-collections.json">Export</a>
@@ -66,6 +88,12 @@
           <div id="search-keywords" class="chips filter" aria-label="Filter by keyword"></div>
         </div>
         <span id="result-count" class="muted"></span>
+        <button id="delete-mode">Delete images…</button>
+        <div id="delete-bar" class="delete-bar" hidden>
+          <span id="delete-count" role="status"></span>
+          <button id="delete-selected" class="danger">Delete</button>
+          <button id="delete-cancel">Cancel</button>
+        </div>
       </section>
 
       <section id="grid" class="grid" aria-label="Images"></section>
