@@ -52,7 +52,9 @@ A sync runs as a background job, one at a time. If the TV is not in Art Mode the
 
 On TVs that report their free photo storage (art API 6.0), a sync first compares it with the size of the images to upload. If they will probably not fit, it warns and still uploads what fits. A full storage, or terms that were not accepted on the TV, also appear in Home Assistant under **Settings > System > Repairs** until a sync works again.
 
-Start a sync with the integration's **Sync Files** button or the `theframe.sync_files` action.
+Images deleted in the collections editor are not uploaded again, even though their files are still in the folder.
+
+Start a sync with the integration's **Sync Files** button, **Sync images** in the collections editor or the `theframe.sync_files` action.
 
 ### Keywords
 
@@ -92,7 +94,15 @@ The integration shows these as attributes of `sensor.the_frame_current_image`.
 - **Images** in the middle, with search by text (title, description, file name), keywords, place and capture date. In a manual collection, clicking an image adds or removes it; Shift-click does the same for a range; *Add all results* adds everything the search shows. ▶ TV shows an image on the TV at once.
 - **Order** at the bottom (manual collections): drag ⠿ to reorder, or select images and use *Move to start* / *Move to end*; Alt+← / Alt+→ moves the focused image one step; *Sort once by* capture time, title or file name. New images are added after the selected image in the strip, otherwise at the end.
 - **Keyword collections** show their keywords in a framed panel above the search, instead of the order strip. They open showing only their own images; *All images* in the search shows the rest. The keyword chips in the search (*Filter by keyword*) only filter what the grid shows and never change a collection.
+- **The strip at the top** shows the image on the TV and controls the slideshow (previous, play/pause, next, time per image) and the image sync, with its progress and problems. Previous and next need the TV in Art Mode; a sync started outside Art Mode waits for it.
+- **Delete images…** (next to the search) lets you click the images to delete, Shift-click for a range, and asks before deleting. See *Deleting images* below.
 - **Play on TV** starts the slideshow with the collection; **Undo** reverts your own last change; **History** lists the changes and restores any earlier revision.
+
+**Deleting images.** A deleted image disappears from the library, all collections, the slideshow and the TV (at once in Art Mode, otherwise as soon as the TV is in Art Mode), and the sync ignores its file from then on. The file itself stays in `image_path`: that folder is often a mirror of a cloud folder or photo library, which would copy a deleted file back, and the add-on cannot delete the original there. So
+
+- *Deleted images* on the left lists them and can restore them, also at their place in manual collections;
+- a file with the same name stays ignored, also when it is copied into the folder again or changed, until you restore it;
+- to remove an image completely, delete it at its source (or in the folder, if nothing mirrors it).
 
 Several people can edit at the same time: everyone sees the others' changes within a second. Edits inside a collection are shown at once and saved in the background; if the connection drops, they are kept in the browser and sent when it is back (the badge at the top shows *Offline – n changes waiting*). Creating, renaming and deleting collections need a connection.
 
@@ -160,6 +170,7 @@ Collections editor:
 - **The badge shows *Offline*:** the editor cannot reach the add-on; edits inside a collection wait in this browser and are sent when the connection is back. Check that the add-on is running. Do not clear the browser's site data while changes are waiting.
 - **A change is reported as not applied:** someone else changed or deleted the collection in the meantime; the editor shows the current state, so redo the change if it is still wanted. **History** shows who changed what.
 - **New collections are missing in Apple Home** (normally they appear on their own): turn on *Reload the HomeKit bridge when collections change* in the integration's options (see the integration's README).
+- **An image in the folder is never uploaded:** it may have been deleted in the editor; look under *Deleted images* and restore it.
 
 Useful lines in the add-on log:
 
@@ -176,8 +187,10 @@ The integration uses the versioned API under `/api/v1`. Its full description is 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/v1/status` | Power state, current image, slideshow, current sync job |
-| `GET /api/v1/events` | Server-sent events: `status` (on connect and whenever it changes), `files` (after a sync), `collection` (after every collection change, with the change, collection, revision and user) |
+| `GET /api/v1/events` | Server-sent events: `status` (on connect and whenever it changes), `files` (after a sync, and when images were deleted or restored), `collection` (after every collection change, with the change, collection, revision and user) |
 | `GET /api/v1/files`, `GET /api/v1/keywords` | Uploaded files with keywords, `title`, `description`, `taken`, `place`, `latitude`, `longitude`; all keywords |
+| `POST /api/v1/files/delete`, `/restore` | Delete images from the library and the TV, or restore them: `{"files": ["..."]}`; the files stay in the image folder |
+| `GET /api/v1/files/deleted` | Deleted images whose file is still in the image folder |
 | `POST /api/v1/sync` | Start a sync job: `202` with the job; `409` while one is queued or running |
 | `POST /api/v1/show` | Show `{"file_name": "..."}` or `{"content_id": "..."}` |
 | `GET`, `PUT /api/v1/slideshow` | Slideshow settings: `enabled`, `interval_minutes`, `mode` (`keywords` or `files`), `keywords`, `files`, `position`; `{"collection": "name"}` loads a collection |
